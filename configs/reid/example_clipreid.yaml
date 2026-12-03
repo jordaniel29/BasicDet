@@ -44,10 +44,10 @@ train:
   seed: 42
   device: "0"
   name: example         # -> runs/reid/<name>/
-  # TRACE's piaspace-clip-reid package, used by evaluate/predict so every eval
+  # The deployed piaspace-clip-reid package, used by evaluate/predict so every eval
   # doubles as a deployment-contract test. Its sibling piaspace-trt-runtime must
   # be importable too.
-  piaspace_pkg: /home/work/Jordan/repo/TRACE_SSAVE-AI-MVP/packages/piaspace-clip-reid/src
+  piaspace_pkg: <path/to/piaspace-clip-reid>/src
   extra: {}             # dotted overrides into the official yacs config,
                         # e.g. SOLVER.STAGE1.LR_MIN: 1.0e-6
 

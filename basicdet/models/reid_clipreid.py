@@ -345,7 +345,7 @@ def _deployed_embedder(config: ClipReIDExperimentConfig, weights: str) -> Any:
     if not (pkg / "piaspace_clip_reid").is_dir():
         raise FileNotFoundError(
             f"piaspace_clip_reid not found under {pkg} — set train.piaspace_pkg to "
-            "<TRACE repo>/packages/piaspace-clip-reid/src"
+            "the src/ dir of a piaspace-clip-reid checkout, e.g. <path/to/piaspace-clip-reid>/src"
         )
     if str(pkg) not in sys.path:
         sys.path.insert(0, str(pkg))

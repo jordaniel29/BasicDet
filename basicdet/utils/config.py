@@ -349,7 +349,7 @@ class ClipReIDTrainConfig(BaseModel):
         seed: Global RNG seed.
         device: ``"auto"``, ``"cpu"``, or a CUDA index string.
         name: Run name; outputs land in ``runs/reid/<name>/``.
-        piaspace_pkg: Path to TRACE's ``piaspace-clip-reid`` package ``src/``
+        piaspace_pkg: Path to the ``piaspace-clip-reid`` package ``src/``
             dir — evaluation embeds through the DEPLOYED encoder so every eval
             doubles as a deployment-contract test.
         extra: Extra ``KEY: value`` overrides merged verbatim onto the official
@@ -366,9 +366,9 @@ class ClipReIDTrainConfig(BaseModel):
     seed: int = 42
     device: str = "auto"
     name: str = "clipreid_person"
-    piaspace_pkg: Path = Path(
-        "/home/work/Jordan/repo/TRACE_SSAVE-AI-MVP/packages/piaspace-clip-reid/src"
-    )
+    # A placeholder, not a usable default: evaluation fails with an actionable
+    # message until a config points it at a real checkout.
+    piaspace_pkg: Path = Path("<path/to/piaspace-clip-reid>/src")
     extra: dict[str, Any] = Field(default_factory=dict)
 
 

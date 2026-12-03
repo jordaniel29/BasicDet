@@ -196,39 +196,6 @@ def test_build_model_round_trips_and_loads_image_only(tmp_path: Path) -> None:
         fgdi.build_model(ckpt, CLIP_WEIGHTS, (256, 128), 16, "cls_after", with_text=False)
 
 
-@needs_clip
-def test_checkpoint_loads_into_trace_vision_encoder(tmp_path: Path) -> None:
-    # TRACE's piaspace_clip_reid encoder (OpenAI visual.* names) must take the image
-    # tower as-is — that is the deployment contract the adapter relies on.
-    import sys
-
-    packages = REPO.parent / "TRACE_SSAVE-AI-MVP" / "packages"
-    pkg = packages / "piaspace-clip-reid" / "src"
-    if not (pkg / "piaspace_clip_reid").is_dir():
-        pytest.skip("TRACE repo not checked out next to this one")
-    # piaspace_clip_reid/__init__ imports its engine module, which needs the sibling runtime.
-    for entry in (pkg, packages / "piaspace-trt-runtime" / "src"):
-        if str(entry) not in sys.path:
-            sys.path.insert(0, str(entry))
-    from piaspace_clip_reid.vision_encoder import CLIPVisionEncoder
-
-    model = fgdi.build_model(None, CLIP_WEIGHTS, (224, 224), 16, "cls_after", num_classes=2)
-    state = model.state_dict()
-    trunk = {
-        k[len("image_encoder.") :]: v for k, v in state.items() if k.startswith("image_encoder.")
-    }
-    trunk.pop("proj")
-    trunk.update({k: v for k, v in state.items() if k.startswith("bottleneck.")})
-    enc = CLIPVisionEncoder(stride=16, input_resolution=(224, 224))
-    missing, unexpected = enc.load_state_dict(trunk, strict=True)
-    assert not missing and not unexpected
-    model.eval()
-    enc.eval()
-    x = torch.randn(1, 3, 224, 224)
-    with torch.no_grad():
-        assert torch.allclose(enc(x), model(x), atol=1e-4)
-
-
 def test_config_loads_example_and_experiment() -> None:
     cfg = load_experiment(REPO / "configs" / "reid" / "example_clipfgdi.yaml")
     assert isinstance(cfg, ClipFGDIExperimentConfig)

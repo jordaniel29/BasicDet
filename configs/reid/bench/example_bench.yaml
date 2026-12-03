@@ -41,11 +41,11 @@ families:
       input_size: [256, 128]
     train:
       device: "0"
-      # Evaluation embeds through TRACE's deployed encoder.
-      piaspace_pkg: <TRACE repo>/packages/piaspace-clip-reid/src
+      # Evaluation embeds through the deployed encoder.
+      piaspace_pkg: <path/to/piaspace-clip-reid>/src
     # piaspace_clip_reid imports the sibling piaspace_trt_runtime package.
     pythonpath:
-      - <TRACE repo>/packages/piaspace-trt-runtime/src
+      - <path/to/piaspace-trt-runtime>/src
 
   reid_personvit:
     model:
