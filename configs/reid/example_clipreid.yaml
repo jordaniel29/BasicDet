@@ -19,7 +19,7 @@ data:
   # crops named <pid>_c<camid>_*.jpg. See assets/data/reid/README.md for which
   # sets exist and how each is built; audit a new one with
   #   python -m curation.reid.audit --dataset <dir>
-  dataset_dir: assets/data/reid/combined_v3
+  dataset_dir: assets/data/reid/combined_v3.1
 
 model:
   backbone: ViT-B-16

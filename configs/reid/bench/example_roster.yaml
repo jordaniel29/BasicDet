@@ -1,0 +1,20 @@
+# Example roster for basicdet.benchmark: score several checkpoints in one sweep.
+#
+#   python -m basicdet.benchmark --bench configs/reid/bench/example_bench.yaml \
+#       --roster configs/reid/bench/example_roster.yaml
+#
+# `trained_on` lists the bench sources whose TRAIN identities the checkpoint saw.
+# It fills the in_domain column, so an in-domain cell is never read as a fair
+# comparison against an out-of-domain one.
+
+checkpoints:
+  - label: personvit_msmt17_released
+    family: reid_personvit
+    weights: assets/model/reid/msmt.vitb.lup.256x128.wopt.csk.4-8.ar.375.n8.e0260.transformer_120.pth
+    trained_on: []
+    note: Released PersonViT ReID weights (https://huggingface.co/lakeAGI/PersonViTReID).
+
+  - label: my_finetune
+    family: reid_personvit
+    weights: runs/reid/<run>/transformer_last.pth
+    trained_on: [market_1501]

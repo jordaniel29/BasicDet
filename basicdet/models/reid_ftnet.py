@@ -20,18 +20,21 @@ import time
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from basicdet.metrics.reid import evaluate_retrieval
 from basicdet.models.reid_data import (
     CropDataset,
+    EmbeddedEval,
     build_test_transform,
     build_train_transform,
+    embed_query_gallery,
     extract_features,
+    load_crop_dir,
     load_market_dataset,
+    save_embeddings,
+    score_embedded,
 )
 from basicdet.utils import tracking
 from basicdet.utils.config import FtNetExperimentConfig
@@ -239,6 +242,29 @@ def train(config: FtNetExperimentConfig) -> Path:
     return last
 
 
+def embed_eval(config: FtNetExperimentConfig, weights: str) -> EmbeddedEval:
+    """Embed the query and gallery splits the way TRACE's ft_net loader does.
+
+    Args:
+        config: The experiment configuration (dataset + architecture + device).
+        weights: Path to a ``net_*.pth`` checkpoint.
+
+    Returns:
+        The query/gallery splits and their L2-normalised features.
+
+    Raises:
+        FileNotFoundError: If the dataset directory or checkpoint is missing.
+    """
+    device = resolve_torch_device(config.train.device)
+    # Evaluation-only sets (e.g. pia_aihub4_v1) ship an empty train split by
+    # design; only query/gallery are embedded here.
+    data = load_market_dataset(config.data.dataset_dir, require_train=False)
+    model = _load_checkpoint(config, weights, device)
+    transform = build_test_transform(config.model.input_size)
+    # flip_tta=True: TRACE's ft_net loader adds the flipped-crop feature.
+    return embed_query_gallery(model, data, transform, device, flip_tta=True)
+
+
 def evaluate(
     config: FtNetExperimentConfig,
     weights: str,
@@ -258,15 +284,7 @@ def evaluate(
         ``{"mAP": ..., "rank1": ..., ...}``.
     """
     del split, conf
-    device = resolve_torch_device(config.train.device)
-    data = load_market_dataset(config.data.dataset_dir)
-    model = _load_checkpoint(config, weights, device)
-    transform = build_test_transform(config.model.input_size)
-    q = extract_features(model, data.query, transform, device)
-    g = extract_features(model, data.gallery, transform, device)
-    return evaluate_retrieval(
-        q, data.query.pids, data.query.camids, g, data.gallery.pids, data.gallery.camids
-    )
+    return score_embedded(embed_eval(config, weights))
 
 
 def predict(
@@ -289,16 +307,9 @@ def predict(
         The ``[N, dim]`` feature matrix.
     """
     del conf
-    from basicdet.models.reid_data import ReIDSplit
-
     device = resolve_torch_device(config.train.device)
-    paths = sorted(Path(source).glob("*.jpg")) + sorted(Path(source).glob("*.png"))
-    split = ReIDSplit(paths, np.zeros(len(paths), np.int64), np.zeros(len(paths), np.int64))
+    crops = load_crop_dir(source)
     model = _load_checkpoint(config, weights, device)
-    feats = extract_features(model, split, build_test_transform(config.model.input_size), device)
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    np.save(output / "features.npy", feats)
-    (output / "index.csv").write_text("\n".join(str(p) for p in paths) + "\n")
-    logger.info("embedded %d crops -> %s", len(paths), output)
+    feats = extract_features(model, crops, build_test_transform(config.model.input_size), device)
+    save_embeddings(output, crops.paths, feats)
     return feats

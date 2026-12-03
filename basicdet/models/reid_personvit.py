@@ -50,23 +50,32 @@ import math
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.nn.functional import margin_ranking_loss, soft_margin_loss
-from torch.utils.data import DataLoader
+from torch.nn.functional import margin_ranking_loss, nll_loss, softplus
+from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 
-from basicdet.metrics.reid import evaluate_retrieval
+from basicdet.models.domain_adv import (
+    DomainClassifier,
+    DomainCropDataset,
+    compact_labels,
+    grad_reverse,
+)
 from basicdet.models.reid_data import (
     CropDataset,
-    MarketDataset,
+    EmbeddedEval,
     RandomIdentitySampler,
-    ReIDSplit,
+    embed_query_gallery,
     extract_features,
+    load_crop_dir,
     load_market_dataset,
+    save_embeddings,
+    score_embedded,
+    score_model,
 )
 from basicdet.utils import tracking
 from basicdet.utils.config import PersonViTExperimentConfig
@@ -96,6 +105,13 @@ _SKIP_ON_LOAD_PREFIXES = ("classifier.", "base.fc.", "base.head.")
 # timm's per-head dim for every ViT size in this family (B 768/12, S 384/6).
 _HEAD_DIM = 64
 
+Backbone = Literal["vit", "timm", "vit_ics"]
+
+# TransReID-SSL's IBN conv stem (``stem_conv=True``): a stride-2 conv stack ahead
+# of the patch projection, so the projection kernel is half the effective patch.
+_ICS_HIDDEN = 64
+_ICS_STRIDE = 2
+
 
 # --------------------------------------------------------------------------- #
 # model
@@ -118,6 +134,12 @@ class PersonViTReID(nn.Module):
         neck_feat: Which feature ``forward`` returns in eval mode — ``after``
             (BNNeck output, what TRACE deploys) or ``before`` (pre-BN class
             token, the upstream ``TEST.NECK_FEAT``).
+        backbone: ``vit`` (timm ViT, TRACE-deployable), ``vit_ics`` (ViT with an IBN
+            conv stem) or ``timm`` (any timm architecture named by ``timm_arch``,
+            benchmark-only — e.g. SigLIP 2 or CLIP image towers).
+        timm_arch: timm architecture name, required for ``backbone="timm"``.
+        timm_global_pool: Pooling override for the timm backbone (``None`` = its
+            timm default); see ``PersonViTModelConfig.timm_global_pool``.
 
     Raises:
         ValueError: If ``neck_feat`` is not ``before`` or ``after``.
@@ -132,33 +154,24 @@ class PersonViTReID(nn.Module):
         patch_size: int = 16,
         drop_path_rate: float = 0.1,
         neck_feat: str = "after",
+        backbone: Backbone = "vit",
+        timm_arch: str | None = None,
+        timm_global_pool: str | None = None,
     ) -> None:
         super().__init__()
-        # Lazy import: keeps `--help` and non-ReID families off the timm import.
-        from timm.models.vision_transformer import VisionTransformer
-
         if neck_feat not in ("before", "after"):
             raise ValueError(f"neck_feat must be 'before' or 'after', got {neck_feat!r}")
         self.neck_feat = neck_feat
         self.embed_dim = embed_dim
-
-        # Exactly the arguments TRACE's adapter rebuilds the backbone with, so
-        # our state_dict keys are its state_dict keys. Anything that adds
-        # parameters (init_values -> layer scale, reg_tokens, SIE) would make
-        # the checkpoint unloadable there.
-        self.base = VisionTransformer(
-            img_size=input_size,
-            patch_size=patch_size,
-            embed_dim=embed_dim,
-            depth=depth,
-            num_heads=embed_dim // _HEAD_DIM,
-            mlp_ratio=4.0,
-            qkv_bias=True,
-            num_classes=0,
-            class_token=True,
-            global_pool="token",
-            drop_path_rate=drop_path_rate,
-        )
+        if backbone == "timm":
+            if not timm_arch:
+                raise ValueError("backbone='timm' needs timm_arch")
+            self.base = _build_timm(timm_arch, input_size, drop_path_rate, timm_global_pool)
+        elif backbone == "vit_ics":
+            self.base = _build_vit(input_size, embed_dim, depth, patch_size, drop_path_rate)
+            self.base.patch_embed = ConvStemPatchEmbed(embed_dim, patch_size)
+        else:
+            self.base = _build_vit(input_size, embed_dim, depth, patch_size, drop_path_rate)
         self.bottleneck = nn.BatchNorm1d(embed_dim)
         # BNNeck: the shift is fixed at 0 so the classifier sees a centred
         # feature (bag-of-tricks); only the scale is learned.
@@ -185,6 +198,142 @@ class PersonViTReID(nn.Module):
         return feat if self.neck_feat == "after" else global_feat
 
 
+def _build_vit(
+    input_size: tuple[int, int],
+    embed_dim: int,
+    depth: int,
+    patch_size: int,
+    drop_path_rate: float,
+) -> nn.Module:
+    """The TRACE-deployable timm ViT backbone."""
+    # Lazy import: keeps `--help` and non-ReID families off the timm import.
+    from timm.models.vision_transformer import VisionTransformer
+
+    # Exactly the arguments TRACE's adapter rebuilds the backbone with, so
+    # our state_dict keys are its state_dict keys. Anything that adds
+    # parameters (init_values -> layer scale, reg_tokens, SIE) would make
+    # the checkpoint unloadable there.
+    return VisionTransformer(
+        img_size=input_size,
+        patch_size=patch_size,
+        embed_dim=embed_dim,
+        depth=depth,
+        num_heads=embed_dim // _HEAD_DIM,
+        mlp_ratio=4.0,
+        qkv_bias=True,
+        num_classes=0,
+        class_token=True,
+        global_pool="token",
+        drop_path_rate=drop_path_rate,
+    )
+
+
+class IBN(nn.Module):
+    """Instance-Batch Normalisation: InstanceNorm on half the channels, BatchNorm on the rest.
+
+    Pan et al., "Two at Once: Enhancing Learning and Generalization Capacities via
+    IBN-Net", ECCV 2018 (https://arxiv.org/abs/1807.09441). Layout and parameter names
+    follow TransReID-SSL's ``vit_pytorch.IBN`` so its checkpoints load unchanged.
+
+    Args:
+        planes: Channel count; the first ``planes // 2`` get InstanceNorm.
+    """
+
+    def __init__(self, planes: int) -> None:
+        super().__init__()
+        self.half_channels = planes // 2
+        self.IN = nn.InstanceNorm2d(self.half_channels, affine=True)
+        self.BN = nn.BatchNorm2d(planes - self.half_channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """``x: [B, planes, H, W]`` -> same shape."""
+        a, b = torch.split(x, [self.half_channels, x.shape[1] - self.half_channels], dim=1)
+        return torch.cat((self.IN(a.contiguous()), self.BN(b.contiguous())), dim=1)
+
+
+class ConvStemPatchEmbed(nn.Module):
+    """TransReID-SSL's IBN conv stem + patch projection (the ``ics`` checkpoints).
+
+    Luo et al., "Self-Supervised Pre-Training for Transformer-Based Person
+    Re-Identification", 2021 (https://arxiv.org/abs/2111.12084), ``stem_conv=True``:
+    7x7/2 conv -> IBN -> ReLU -> 3x3 conv -> IBN -> ReLU -> 3x3 conv -> BN -> ReLU, then a
+    ``patch_size / 2`` projection, so the token grid equals a plain ``patch_size`` ViT's.
+
+    Args:
+        embed_dim: Token width.
+        patch_size: Effective patch side in pixels (16).
+    """
+
+    def __init__(self, embed_dim: int, patch_size: int) -> None:
+        super().__init__()
+        h = _ICS_HIDDEN
+        self.conv = nn.Sequential(
+            nn.Conv2d(3, h, kernel_size=7, stride=_ICS_STRIDE, padding=3, bias=False),
+            IBN(h),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(h, h, kernel_size=3, stride=1, padding=1, bias=False),
+            IBN(h),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(h, h, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(h),
+            nn.ReLU(inplace=True),
+        )
+        proj = patch_size // _ICS_STRIDE
+        self.proj = nn.Conv2d(h, embed_dim, kernel_size=proj, stride=proj)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """``x: [B, 3, H, W]`` -> tokens ``[B, (H/16)*(W/16), embed_dim]``."""
+        return self.proj(self.conv(x)).flatten(2).transpose(1, 2)
+
+
+def _build_timm(
+    timm_arch: str,
+    input_size: tuple[int, int],
+    drop_path_rate: float,
+    global_pool: str | None = None,
+) -> nn.Module:
+    """Any timm image encoder as a pooled-feature backbone (benchmark-only).
+
+    ``num_classes=0`` drops the head — for timm's CLIP towers that is the 512-d
+    image-text projection, so the feature is the 768-d pooled token; for SigLIP
+    and Perception Encoder the attention-pool (MAP) head is part of the encoder
+    and is kept. ``global_pool`` overrides the architecture's default read-out
+    (DINOv3 defaults to ``avg`` in timm; ``token`` matches upstream).
+    """
+    import timm
+
+    if global_pool is None:  # keep the architecture's own default read-out
+        return timm.create_model(
+            timm_arch,
+            pretrained=False,
+            img_size=input_size,
+            num_classes=0,
+            drop_path_rate=drop_path_rate,
+        )
+    return timm.create_model(
+        timm_arch,
+        pretrained=False,
+        img_size=input_size,
+        num_classes=0,
+        drop_path_rate=drop_path_rate,
+        global_pool=global_pool,
+    )
+
+
+def _backbone_kind(backbone_state: dict[str, torch.Tensor]) -> Backbone:
+    """``vit_ics`` for an IBN conv stem, else ``vit``.
+
+    Raises:
+        ValueError: If the backbone carries register tokens (a ViT-5 checkpoint;
+            that backbone was dropped from this family).
+    """
+    if "reg_token" in backbone_state:
+        raise ValueError(
+            "backbone has reg_token: ViT-5 checkpoints are no longer supported by reid_personvit"
+        )
+    return "vit_ics" if "patch_embed.conv.0.weight" in backbone_state else "vit"
+
+
 def _infer_architecture(backbone_state: dict[str, torch.Tensor]) -> tuple[int, int, int]:
     """Read ``(embed_dim, depth, patch_size)`` off a backbone state-dict.
 
@@ -203,6 +352,8 @@ def _infer_architecture(backbone_state: dict[str, torch.Tensor]) -> tuple[int, i
     embed_dim = int(backbone_state["cls_token"].shape[-1])
     depth = 1 + max(int(k.split(".")[1]) for k in backbone_state if k.startswith("blocks."))
     patch_size = int(backbone_state["patch_embed.proj.weight"].shape[-1])
+    if "patch_embed.conv.0.weight" in backbone_state:  # conv stem halves the projection
+        patch_size *= _ICS_STRIDE
     return embed_dim, depth, patch_size
 
 
@@ -248,6 +399,8 @@ def build_model(
     input_size: tuple[int, int],
     drop_path_rate: float = 0.1,
     neck_feat: str = "after",
+    timm_arch: str | None = None,
+    timm_global_pool: str | None = None,
 ) -> PersonViTReID:
     """Build a :class:`PersonViTReID` warm-started from a checkpoint.
 
@@ -262,6 +415,11 @@ def build_model(
         input_size: ``(H, W)`` crop resolution.
         drop_path_rate: Stochastic-depth rate (0 for inference).
         neck_feat: ``after`` (BNNeck output) or ``before`` (pre-BN token).
+        timm_arch: Build the backbone as this timm architecture (see
+            ``PersonViTModelConfig.timm_arch``); ``None`` for the plain ViT read off
+            the checkpoint.
+        timm_global_pool: Pooling override for that timm backbone (see
+            ``PersonViTModelConfig.timm_global_pool``).
 
     Returns:
         The model on CPU, in whatever mode ``nn.Module`` starts in (train).
@@ -281,7 +439,20 @@ def build_model(
         )
     state = torch.load(weights, map_location="cpu", weights_only=True)
     backbone_state, bnneck_state = _split_checkpoint(state)
+    if timm_arch:
+        return _build_timm_model(
+            weights.name,
+            backbone_state,
+            bnneck_state,
+            timm_arch,
+            num_classes,
+            input_size,
+            drop_path_rate,
+            neck_feat,
+            timm_global_pool,
+        )
     embed_dim, depth, patch_size = _infer_architecture(backbone_state)
+    backbone = _backbone_kind(backbone_state)
 
     tokens = int(backbone_state["pos_embed"].shape[1])
     expected = 1 + (input_size[0] // patch_size) * (input_size[1] // patch_size)
@@ -302,6 +473,7 @@ def build_model(
         patch_size=patch_size,
         drop_path_rate=drop_path_rate,
         neck_feat=neck_feat,
+        backbone=backbone,
     )
     missing, unexpected = model.base.load_state_dict(backbone_state, strict=False)
     if missing or unexpected:
@@ -312,15 +484,59 @@ def build_model(
         model.bottleneck.load_state_dict(bnneck_state)
     else:  # a backbone-only checkpoint: BNNeck starts from the identity mapping
         logger.warning("%s has no bottleneck.* — BNNeck initialised fresh", weights.name)
+    if backbone == "vit_ics":
+        logger.warning(
+            "%s is a %s backbone — TRACE's personvit loader cannot load it", weights.name, backbone
+        )
     logger.info(
-        "PersonViT: %s -> ViT dim=%d depth=%d patch=%d, %d ids, neck_feat=%s",
+        "PersonViT: %s -> %s dim=%d depth=%d patch=%d, %d ids, neck_feat=%s",
         weights.name,
+        backbone,
         embed_dim,
         depth,
         patch_size,
         num_classes,
         neck_feat,
     )
+    return model
+
+
+def _build_timm_model(
+    name: str,
+    backbone_state: dict[str, torch.Tensor],
+    bnneck_state: dict[str, torch.Tensor],
+    timm_arch: str,
+    num_classes: int,
+    input_size: tuple[int, int],
+    drop_path_rate: float,
+    neck_feat: str,
+    timm_global_pool: str | None = None,
+) -> PersonViTReID:
+    """:func:`build_model` for a ``timm_arch`` backbone; the strict load is the shape check."""
+    embed_dim = int(backbone_state["patch_embed.proj.weight"].shape[0])
+    model = PersonViTReID(
+        num_classes=num_classes,
+        input_size=input_size,
+        embed_dim=embed_dim,
+        drop_path_rate=drop_path_rate,
+        neck_feat=neck_feat,
+        backbone="timm",
+        timm_arch=timm_arch,
+        timm_global_pool=timm_global_pool,
+    )
+    hint = (
+        f"{name} does not match timm {timm_arch!r} at {input_size} — was it converted at "
+        "this input_size by curation/convert_timm_vit.py, and is timm_arch the same?"
+    )
+    try:
+        missing, unexpected = model.base.load_state_dict(backbone_state, strict=False)
+    except RuntimeError as err:  # shape mismatches raise inside load_state_dict
+        raise RuntimeError(f"{hint}\n{str(err)[:500]}") from err
+    if missing or unexpected:
+        raise RuntimeError(f"{hint} missing={missing[:5]} unexpected={unexpected[:5]}")
+    if bnneck_state:
+        model.bottleneck.load_state_dict(bnneck_state)
+    logger.warning("%s is a timm %s backbone — TRACE cannot load it", name, timm_arch)
     return model
 
 
@@ -414,7 +630,11 @@ def batch_hard_triplet_loss(
     dist_an = dist.masked_fill(same, float("inf")).min(dim=1).values
     target = torch.ones_like(dist_an)
     if margin is None:
-        return soft_margin_loss(dist_an - dist_ap, target)
+        # softplus(ap - an) == soft_margin_loss(an - ap, +1) == log(1 + exp(ap - an)),
+        # but torch's soft_margin_loss computes exp() directly and returns inf once
+        # the gap passes ~88 — which an ImageNet ViT's ~85-norm features reach on
+        # step 0. softplus is the overflow-safe form of the same function.
+        return softplus(dist_ap - dist_an).mean()
     return margin_ranking_loss(dist_an, dist_ap, target, margin=margin)
 
 
@@ -455,8 +675,14 @@ def _build_optimizer(
     bias_lr_factor: float,
     weight_decay: float,
     weight_decay_bias: float,
+    extra: nn.Module | None = None,
+    extra_lr_factor: float = 1.0,
 ) -> torch.optim.Optimizer:
-    """SGD with upstream's two param groups: biases get a scaled LR and their own decay."""
+    """SGD with upstream's two param groups: biases get a scaled LR and their own decay.
+
+    ``extra`` (the camera-adversarial head, when on) gets a third group at
+    ``base_lr * extra_lr_factor``; ``train()`` rescales the groups positionally.
+    """
     biases: list[torch.nn.Parameter] = []
     others: list[torch.nn.Parameter] = []
     for name, param in model.named_parameters():
@@ -464,52 +690,28 @@ def _build_optimizer(
             continue
         (biases if name.endswith("bias") else others).append(param)
     # Group order matters: train() rescales group LRs positionally each epoch.
-    return torch.optim.SGD(
-        [
-            {"params": others, "lr": base_lr, "weight_decay": weight_decay},
+    groups: list[dict[str, Any]] = [
+        {"params": others, "lr": base_lr, "weight_decay": weight_decay},
+        {
+            "params": biases,
+            "lr": base_lr * bias_lr_factor,
+            "weight_decay": weight_decay_bias,
+        },
+    ]
+    if extra is not None:
+        groups.append(
             {
-                "params": biases,
-                "lr": base_lr * bias_lr_factor,
-                "weight_decay": weight_decay_bias,
-            },
-        ],
-        momentum=_SGD_MOMENTUM,
-    )
+                "params": list(extra.parameters()),
+                "lr": base_lr * extra_lr_factor,
+                "weight_decay": weight_decay,
+            }
+        )
+    return torch.optim.SGD(groups, momentum=_SGD_MOMENTUM)
 
 
 # --------------------------------------------------------------------------- #
 # pipeline
 # --------------------------------------------------------------------------- #
-def _embed(model: PersonViTReID, split: ReIDSplit, transform: Callable, device: str) -> np.ndarray:
-    """Embed one split the way the deployment does.
-
-    ``flip_tta=False``: TRACE's adapter embeds each crop once, so scoring with
-    flip augmentation would report a number the deployment cannot reach.
-    """
-    return extract_features(model, split, transform, device, flip_tta=False)
-
-
-def _score_retrieval(
-    model: PersonViTReID, data: MarketDataset, input_size: tuple[int, int], device: str
-) -> dict[str, float]:
-    """Embed query + gallery with the deployed read-out and score retrieval."""
-    transform = build_test_transform(input_size)
-    was_training = model.training
-    model.eval()
-    query = _embed(model, data.query, transform, device)
-    gallery = _embed(model, data.gallery, transform, device)
-    if was_training:
-        model.train()
-    return evaluate_retrieval(
-        query,
-        data.query.pids,
-        data.query.camids,
-        gallery,
-        data.gallery.pids,
-        data.gallery.camids,
-    )
-
-
 def train(config: PersonViTExperimentConfig) -> Path:
     """Fine-tune PersonViT on the configured Market-1501-layout dataset.
 
@@ -539,12 +741,34 @@ def train(config: PersonViTExperimentConfig) -> Path:
         input_size=config.model.input_size,
         drop_path_rate=config.model.drop_path,
         neck_feat=config.model.neck_feat,
+        timm_arch=config.model.timm_arch,
+        timm_global_pool=config.model.timm_global_pool,
     ).to(device)
 
+    train_transform = build_train_transform(config.model.input_size, config.train.random_erasing)
+    cam_adv = config.train.camera_adv
+    cam_head: DomainClassifier | None = None
+    dataset: Dataset
+    if cam_adv is not None:
+        cam_labels, cam_map = compact_labels(data.train.camids)
+        dataset = DomainCropDataset(data.train, cam_labels, train_transform)
+        cam_head = DomainClassifier(model.bottleneck.num_features, cam_adv.hidden, len(cam_map)).to(
+            device
+        )
+        counts = np.bincount(cam_labels)
+        logger.info(
+            "camera-adversarial head: %d cameras, weight %.3g, grl %.3g, head lr x%.3g, "
+            "majority share %.3f",
+            len(cam_map),
+            cam_adv.weight,
+            cam_adv.grl_scale,
+            cam_adv.head_lr_factor,
+            counts.max() / counts.sum(),
+        )
+    else:
+        dataset = CropDataset(data.train, train_transform)
     loader = DataLoader(
-        CropDataset(
-            data.train, build_train_transform(config.model.input_size, config.train.random_erasing)
-        ),
+        dataset,
         batch_size=config.train.batch,
         sampler=RandomIdentitySampler(data.train, config.train.batch, config.train.num_instances),
         num_workers=config.train.workers,
@@ -557,6 +781,11 @@ def train(config: PersonViTExperimentConfig) -> Path:
         config.train.bias_lr_factor,
         config.train.weight_decay,
         config.train.weight_decay_bias,
+        extra=cam_head,
+        extra_lr_factor=cam_adv.head_lr_factor if cam_adv is not None else 1.0,
+    )
+    lr_factors = (1.0, config.train.bias_lr_factor) + (
+        (cam_adv.head_lr_factor,) if cam_adv is not None else ()
     )
     amp_enabled = config.train.amp and device.startswith("cuda")
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
@@ -587,17 +816,20 @@ def train(config: PersonViTExperimentConfig) -> Path:
         lr = lr_at_epoch(
             epoch - 1, config.train.lr, config.train.epochs, config.train.warmup_epochs
         )
-        for group, factor in zip(
-            optimizer.param_groups, (1.0, config.train.bias_lr_factor), strict=True
-        ):
+        for group, factor in zip(optimizer.param_groups, lr_factors, strict=True):
             group["lr"] = lr * factor
 
         model.train()
+        if cam_head is not None:
+            cam_head.train()
         start = time.time()
         totals = {"loss": 0.0, "id_loss": 0.0, "tri_loss": 0.0, "acc": 0.0}
+        if cam_head is not None:
+            totals.update(cam_loss=0.0, cam_acc=0.0)
         n_batches = 0
-        for images, labels in loader:
-            images, labels = images.to(device, non_blocking=True), labels.to(device)
+        for batch in loader:
+            images, labels = batch[0].to(device, non_blocking=True), batch[1].to(device)
+            cams = batch[2].to(device) if cam_head is not None else None
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast("cuda", dtype=torch.float16, enabled=amp_enabled):
                 logits, features = model(images)
@@ -607,6 +839,13 @@ def train(config: PersonViTExperimentConfig) -> Path:
                     config.train.id_loss_weight * id_loss
                     + config.train.triplet_loss_weight * tri_loss
                 )
+                if cam_head is not None and cam_adv is not None and cams is not None:
+                    # Reversed gradient: the head learns the camera, the encoder unlearns it.
+                    cam_logp = cam_head(grad_reverse(features, cam_adv.grl_scale))
+                    cam_loss = nll_loss(cam_logp, cams)
+                    loss = loss + cam_adv.weight * cam_loss
+                    totals["cam_loss"] += float(cam_loss.item())
+                    totals["cam_acc"] += float((cam_logp.argmax(1) == cams).float().mean().item())
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
@@ -621,11 +860,14 @@ def train(config: PersonViTExperimentConfig) -> Path:
         stats.update(epoch=epoch, lr=lr, sec=round(time.time() - start, 1))
         logger.info(
             "epoch %(epoch)d: loss=%(loss).4f id=%(id_loss).4f tri=%(tri_loss).4f "
-            "acc=%(acc).4f lr=%(lr).6f %(sec)ss",
+            "acc=%(acc).4f lr=%(lr).6f %(sec)ss"
+            + (" cam=%(cam_loss).4f cam_acc=%(cam_acc).4f" if cam_head is not None else ""),
             stats,
         )
         if config.train.eval_period and epoch % config.train.eval_period == 0:
-            stats.update(_score_retrieval(model, data, config.model.input_size, device))
+            # flip_tta=False: TRACE's adapter embeds each crop once.
+            transform = build_test_transform(config.model.input_size)
+            stats.update(score_model(model, data, transform, device, flip_tta=False))
         if use_wandb:
             wandb.log(stats)
         if epoch % config.train.checkpoint_period == 0:
@@ -633,10 +875,62 @@ def train(config: PersonViTExperimentConfig) -> Path:
 
     last = out_dir / "transformer_last.pth"
     torch.save(model.state_dict(), last)
+    if cam_head is not None:
+        # Training-only; kept beside the checkpoint for the record, never loaded by TRACE.
+        torch.save(cam_head.state_dict(), out_dir / "camera_adv_head_last.pth")
     if use_wandb:
         wandb.finish()
     logger.info("saved %s (TRACE-ready: backend: personvit, weights_path: <this>)", last)
     return last
+
+
+def _load_for_inference(
+    config: PersonViTExperimentConfig, weights: str, device: str
+) -> PersonViTReID:
+    """Build a checkpoint for embedding: eval mode, no stochastic depth.
+
+    ``num_classes`` only sizes the identity head, which inference never uses (the
+    checkpoint's own head is skipped on load), so 1 works for every dataset,
+    including eval-only sets with no train identities.
+    """
+    model = build_model(
+        Path(weights),
+        num_classes=1,
+        input_size=config.model.input_size,
+        drop_path_rate=0.0,
+        neck_feat=config.model.neck_feat,
+        timm_arch=config.model.timm_arch,
+        timm_global_pool=config.model.timm_global_pool,
+    ).to(device)
+    model.eval()
+    return model
+
+
+def embed_eval(config: PersonViTExperimentConfig, weights: str) -> EmbeddedEval:
+    """Embed the query and gallery splits with the deployed read-out.
+
+    Uses the feature ``model.neck_feat`` selects — ``after`` by default, i.e. the
+    one TRACE deploys — and no flip TTA, matching TRACE's adapter.
+
+    Args:
+        config: The experiment configuration (dataset + read-out + device).
+        weights: Path to a ``transformer_*.pth`` checkpoint.
+
+    Returns:
+        The query/gallery splits and their L2-normalised features.
+
+    Raises:
+        FileNotFoundError: If the dataset directory or checkpoint is missing.
+    """
+    device = resolve_torch_device(config.train.device)
+    # Evaluation-only sets (e.g. pia_aihub4_v1) ship an empty train split by
+    # design; only query/gallery are embedded here.
+    data = load_market_dataset(config.data.dataset_dir, require_train=False)
+    model = _load_for_inference(config, weights, device)
+    transform = build_test_transform(config.model.input_size)
+    # flip_tta=False: TRACE's adapter embeds each crop once, so flip augmentation would
+    # report a number the deployment cannot reach.
+    return embed_query_gallery(model, data, transform, device, flip_tta=False)
 
 
 def evaluate(
@@ -661,18 +955,7 @@ def evaluate(
         ``{"mAP": ..., "rank1": ..., ...}``.
     """
     del split, conf
-    device = resolve_torch_device(config.train.device)
-    data = load_market_dataset(config.data.dataset_dir)
-    # num_classes only sizes the head we are about to ignore; the checkpoint's
-    # own head is skipped on load, so any positive value works.
-    model = build_model(
-        Path(weights),
-        num_classes=data.num_train_pids,
-        input_size=config.model.input_size,
-        drop_path_rate=0.0,
-        neck_feat=config.model.neck_feat,
-    ).to(device)
-    return _score_retrieval(model, data, config.model.input_size, device)
+    return score_embedded(embed_eval(config, weights))
 
 
 def predict(
@@ -696,20 +979,10 @@ def predict(
     """
     del conf
     device = resolve_torch_device(config.train.device)
-    paths = sorted(Path(source).glob("*.jpg")) + sorted(Path(source).glob("*.png"))
-    split = ReIDSplit(paths, np.zeros(len(paths), np.int64), np.zeros(len(paths), np.int64))
-    model = build_model(
-        Path(weights),
-        num_classes=1,
-        input_size=config.model.input_size,
-        drop_path_rate=0.0,
-        neck_feat=config.model.neck_feat,
-    ).to(device)
-    model.eval()
-    feats = _embed(model, split, build_test_transform(config.model.input_size), device)
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    np.save(output / "features.npy", feats)
-    (output / "index.csv").write_text("\n".join(str(p) for p in paths) + "\n")
-    logger.info("embedded %d crops -> %s", len(paths), output)
+    crops = load_crop_dir(source)
+    model = _load_for_inference(config, weights, device)
+    feats = extract_features(
+        model, crops, build_test_transform(config.model.input_size), device, flip_tta=False
+    )
+    save_embeddings(output, crops.paths, feats)
     return feats

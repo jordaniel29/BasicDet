@@ -25,6 +25,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 logger = logging.getLogger("curation.reid.crops")
 
@@ -132,6 +133,78 @@ def crop_name(pid: int, camera: int, sequence: int, frame: int) -> str:
     fields are load-bearing; the rest is provenance.
     """
     return f"{pid}_c{camera}_s{sequence:02d}_f{frame:06d}.jpg"
+
+
+def front_visibility(boxes: list[MotBox]) -> list[float]:
+    """Approximate visibility for sources whose ground truth has no ``vis`` column.
+
+    A box whose bottom edge is lower in the image is nearer the camera, so it is
+    taken to stand in front. A box's covered fraction is the summed intersection
+    with such boxes in the same frame, clipped to 1; overlaps between occluders are
+    double-counted, so it errs towards dropping. Needed for MTMMC (no vis column)
+    and MMPTrack (boxes projected from 3D, so a person hidden behind another still
+    gets a full box).
+
+    Args:
+        boxes: Boxes of one camera; their own ``vis`` is ignored.
+
+    Returns:
+        Visibility in ``[0, 1]`` per box, in input order.
+    """
+    by_frame: dict[int, list[int]] = defaultdict(list)
+    for i, b in enumerate(boxes):
+        by_frame[b.frame].append(i)
+    vis = [1.0] * len(boxes)
+    for idx in by_frame.values():
+        for i in idx:
+            b = boxes[i]
+            covered = 0.0
+            for j in idx:
+                o = boxes[j]
+                if j == i or o.y + o.h <= b.y + b.h:
+                    continue
+                iw = min(b.x + b.w, o.x + o.w) - max(b.x, o.x)
+                ih = min(b.y + b.h, o.y + o.h) - max(b.y, o.y)
+                if iw > 0 and ih > 0:
+                    covered += iw * ih
+            vis[i] = max(0.0, 1.0 - covered / max(b.w * b.h, 1.0))
+    return vis
+
+
+def iou_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """IoU between ``[n, 4]`` and ``[m, 4]`` ltrb boxes; returns ``[n, m]``."""
+    lt = np.maximum(a[:, None, :2], b[None, :, :2])
+    rb = np.minimum(a[:, None, 2:], b[None, :, 2:])
+    inter = np.clip(rb - lt, 0, None).prod(axis=2)
+    area_a = (a[:, 2:] - a[:, :2]).prod(axis=1)
+    area_b = (b[:, 2:] - b[:, :2]).prod(axis=1)
+    return inter / np.maximum(area_a[:, None] + area_b[None, :] - inter, 1e-9)
+
+
+def matched_iou(gt: np.ndarray, det: np.ndarray) -> np.ndarray:
+    """IoU of each labelled box with the detection assigned to it, 0 if none.
+
+    For sources whose boxes are projected from 3D (MMPTrack, WILDTRACK), where a
+    person hidden behind furniture or another person still has a full box: a crop
+    is trusted only if a person detector also finds it. Assignment is one-to-one
+    (Hungarian) over ALL labelled boxes of the frame, so a detection of the person
+    in front is claimed by that person's box and cannot vouch for someone hidden
+    behind them.
+
+    Args:
+        gt: ``[n, 4]`` ltrb labelled boxes of one frame.
+        det: ``[m, 4]`` ltrb person detections of the same frame.
+
+    Returns:
+        ``[n]`` matched IoU per labelled box.
+    """
+    out = np.zeros(len(gt))
+    if len(gt) == 0 or len(det) == 0:
+        return out
+    iou = iou_matrix(gt, det)
+    rows, cols = linear_sum_assignment(-iou)
+    out[rows] = iou[rows, cols]
+    return out
 
 
 def load_mot(path: Path) -> list[MotBox]:

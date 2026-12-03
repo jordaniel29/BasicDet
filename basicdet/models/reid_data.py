@@ -30,6 +30,8 @@ from PIL import Image
 from torch.utils.data import DataLoader, Dataset, Sampler
 from torchvision import transforms
 
+from basicdet.metrics.reid import evaluate_retrieval
+
 logger = logging.getLogger(__name__)
 
 # `0042_c15_...` / `-1_c3s2_...` — Market-1501 and our curated sets alike.
@@ -90,8 +92,33 @@ class MarketDataset:
     num_train_pids: int
 
 
+@dataclass(frozen=True)
+class EmbeddedEval:
+    """Query and gallery crops together with their embeddings.
+
+    Every family's ``embed_eval`` returns this, so a caller can score retrieval,
+    gate separability, or anything else from ONE embedding pass — embedding is
+    the expensive part (mtmmc_v2 is 77k crops), and the benchmark needs both.
+
+    Attributes:
+        query: Query split (paths, pids, camids).
+        gallery: Gallery split (junk ``pid == -1`` retained).
+        query_feats: ``[len(query), dim]`` float32 L2-normalised features.
+        gallery_feats: ``[len(gallery), dim]`` float32 L2-normalised features.
+    """
+
+    query: ReIDSplit
+    gallery: ReIDSplit
+    query_feats: np.ndarray
+    gallery_feats: np.ndarray
+
+
+def _image_paths(directory: Path) -> list[Path]:
+    return sorted(directory.glob("*.jpg")) + sorted(directory.glob("*.png"))
+
+
 def _scan_split(split_dir: Path) -> ReIDSplit:
-    paths = sorted(p for p in split_dir.glob("*.jpg")) + sorted(split_dir.glob("*.png"))
+    paths = _image_paths(split_dir)
     pids, camids = [], []
     for p in paths:
         pid, camid = parse_market_name(p)
@@ -320,3 +347,111 @@ def extract_features(
         out = torch.nn.functional.normalize(out.float(), p=2, dim=1)
         feats.append(out.cpu().numpy().astype(np.float32))
     return np.concatenate(feats, axis=0)
+
+
+def embed_query_gallery(
+    model: torch.nn.Module,
+    data: MarketDataset,
+    transform: Callable,
+    device: str,
+    flip_tta: bool,
+) -> EmbeddedEval:
+    """Embed a dataset's query and gallery splits with :func:`extract_features`.
+
+    Args:
+        model: Feature extractor mapping ``[B, 3, H, W]`` to ``[B, dim]``.
+        data: Dataset whose query/gallery are embedded.
+        transform: Eval-time preprocessing (must mirror the TRACE adapter).
+        device: Torch device string.
+        flip_tta: Add flipped-image features; must match the deployed embedder.
+
+    Returns:
+        The splits with their L2-normalised features.
+    """
+    return EmbeddedEval(
+        query=data.query,
+        gallery=data.gallery,
+        query_feats=extract_features(model, data.query, transform, device, flip_tta=flip_tta),
+        gallery_feats=extract_features(model, data.gallery, transform, device, flip_tta=flip_tta),
+    )
+
+
+def score_model(
+    model: torch.nn.Module,
+    data: MarketDataset,
+    transform: Callable,
+    device: str,
+    flip_tta: bool,
+) -> dict[str, float]:
+    """Score retrieval mid-training, then put the model back in its previous mode.
+
+    Args:
+        model: Model being trained.
+        data: Dataset whose query/gallery are scored.
+        transform: Eval-time preprocessing.
+        device: Torch device string.
+        flip_tta: Add flipped-image features; must match the deployed embedder.
+
+    Returns:
+        ``{"mAP": ..., "rank1": ..., ...}``.
+    """
+    was_training = model.training
+    embedded = embed_query_gallery(model, data, transform, device, flip_tta)
+    model.train(was_training)
+    return score_embedded(embedded)
+
+
+def score_embedded(embedded: EmbeddedEval) -> dict[str, float]:
+    """Score query-gallery retrieval (mAP / CMC) from one embedding pass.
+
+    Args:
+        embedded: Query and gallery splits with their features.
+
+    Returns:
+        ``{"mAP": ..., "rank1": ..., ...}``.
+    """
+    return evaluate_retrieval(
+        embedded.query_feats,
+        embedded.query.pids,
+        embedded.query.camids,
+        embedded.gallery_feats,
+        embedded.gallery.pids,
+        embedded.gallery.camids,
+    )
+
+
+def load_crop_dir(source: Path) -> ReIDSplit:
+    """Every ``.jpg`` / ``.png`` crop under ``source`` as an unlabelled split.
+
+    Crops to embed for ``predict`` carry no identity, so pid and camid are 0.
+
+    Args:
+        source: Directory of person crops.
+
+    Returns:
+        The split, paths sorted.
+
+    Raises:
+        FileNotFoundError: If ``source`` is not a directory.
+    """
+    source = Path(source)
+    if not source.is_dir():
+        raise FileNotFoundError(f"crop directory not found: {source}")
+    paths = _image_paths(source)
+    zeros = np.zeros(len(paths), np.int64)
+    return ReIDSplit(paths, zeros, zeros.copy())
+
+
+def save_embeddings(output: Path, paths: list[Path], feats: np.ndarray) -> None:
+    """Write ``features.npy`` and an ``index.csv`` naming the crop of each row.
+
+    Args:
+        output: Output directory (created if missing).
+        paths: Crop paths, in row order of ``feats``.
+        feats: ``[len(paths), dim]`` features.
+    """
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    np.save(output / "features.npy", feats)
+    (output / "index.csv").write_text("\n".join(str(p) for p in paths) + "\n")
+    logger.info("embedded %d crops -> %s", len(paths), output)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from curation.reid import crops, package
@@ -244,3 +245,75 @@ def test_crop_scores_round_trip(tmp_path: Path) -> None:
 def test_missing_crop_scores_fails_loudly(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="run the review stage"):
         scoring.load_crop_scores(tmp_path / "absent.csv")
+
+
+# --- outlier scoring ----------------------------------------------------------
+def _unit(vectors: list[list[float]]) -> np.ndarray:
+    f = np.asarray(vectors, dtype=np.float32)
+    return f / np.linalg.norm(f, axis=1, keepdims=True)
+
+
+def test_core_similarity_exposes_outliers_more_than_the_plain_centroid() -> None:
+    # Six crops of the target, two of something else: the plain centroid is dragged
+    # toward the outliers, the core centroid is not.
+    f = _unit([[1, 0.05 * i, 0] for i in range(6)] + [[0, 0, 1], [0, 0.1, 1]])
+    plain = f @ scoring.centroid(f)
+    core = scoring.core_similarity(f)
+    assert core[6:].max() < plain[6:].min()
+    assert core[:6].min() > 0.95
+
+
+def test_track_local_similarity_flags_a_single_foreign_frame() -> None:
+    track = _unit([[1, 0, 0]] * 3 + [[0, 1, 0]] + [[1, 0, 0]] * 3)
+    local = scoring.track_local_similarity(track, window=2)
+    assert local[3] < 0.05
+    assert local[[0, 6]].min() > 0.99  # frames away from the switch are untouched
+
+
+def test_track_local_similarity_of_a_single_crop_never_drops_it() -> None:
+    assert scoring.track_local_similarity(_unit([[1, 0, 0]])).tolist() == [1.0]
+
+
+def test_front_visibility_only_counts_boxes_nearer_the_camera() -> None:
+    back = box(1, tid=1, x=100.0, y=100.0, w=40.0, h=100.0)  # bottom edge at 200
+    front = box(1, tid=2, x=120.0, y=120.0, w=40.0, h=100.0)  # bottom edge at 220
+    elsewhere = box(2, tid=3, x=100.0, y=100.0, w=40.0, h=100.0)  # other frame
+    vis = crops.front_visibility([back, front, elsewhere])
+    assert vis[0] == pytest.approx(1.0 - (20 * 80) / (40 * 100))
+    assert vis[1] == 1.0
+    assert vis[2] == 1.0
+
+
+def test_matched_iou_is_one_to_one() -> None:
+    # Two labelled boxes, one detection on the front person: the hidden person's
+    # box must not inherit the front person's detection.
+    gt = np.array([[0, 0, 10, 20], [1, 0, 11, 20]], dtype=float)
+    det = np.array([[0, 0, 10, 20]], dtype=float)
+    out = crops.matched_iou(gt, det)
+    assert out[0] == pytest.approx(1.0)
+    assert out[1] == 0.0
+
+
+def test_matched_iou_without_detections_is_zero() -> None:
+    gt = np.array([[0, 0, 10, 20]], dtype=float)
+    assert crops.matched_iou(gt, np.zeros((0, 4))).tolist() == [0.0]
+
+
+def test_scan_split_separates_unparseable_names(tmp_path: Path) -> None:
+    for name in ("0002_c1_f1.jpg", "-1_c3_f2.png", "bad_name.jpg"):
+        (tmp_path / name).write_bytes(b"")
+    (tmp_path / "README.md").write_text("ignored")
+    parsed, bad = package.scan_split(tmp_path)
+    assert [(p.name, pid, cam) for p, pid, cam in parsed] == [
+        ("-1_c3_f2.png", -1, 3),
+        ("0002_c1_f1.jpg", 2, 1),
+    ]
+    assert [p.name for p in bad] == ["bad_name.jpg"]
+
+
+def test_combine_scan_refuses_unparseable_names(tmp_path: Path) -> None:
+    from curation.reid import combine
+
+    (tmp_path / "bad_name.jpg").write_bytes(b"")
+    with pytest.raises(ValueError, match="unparseable"):
+        combine.scan(tmp_path)

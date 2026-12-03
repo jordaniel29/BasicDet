@@ -8,7 +8,7 @@
 family: reid_personvit
 
 data:
-  dataset_dir: assets/data/reid/combined_v3
+  dataset_dir: assets/data/reid/combined_v3.1
 
 model:
   # LUPerson MIM backbone in TransReID layout. curation/convert_personvit_mim.py

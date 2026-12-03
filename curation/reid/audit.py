@@ -27,38 +27,18 @@ from __future__ import annotations
 import argparse
 import logging
 import random
-import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import cv2
 
+from curation.reid.package import SPLITS, scan_split
+
 logger = logging.getLogger("curation.audit_reid")
 
-SPLITS = ("bounding_box_train", "query", "bounding_box_test")
-NAME_RE = re.compile(r"^(-?\d+)_c(\d+)")
 # Below this a crop is upscaling noise at the 256x128 input, not appearance signal.
 MIN_USEFUL_H = 64
 MIN_USEFUL_W = 24
-
-
-def scan(split_dir: Path) -> tuple[list[tuple[Path, int, int]], list[Path]]:
-    """Parse ``<pid>_c<camid>`` out of every image name in one split.
-
-    Returns:
-        ``(parsed, unparseable)`` where parsed items are ``(path, pid, camid)``.
-    """
-    parsed: list[tuple[Path, int, int]] = []
-    bad: list[Path] = []
-    for p in sorted(split_dir.iterdir()):
-        if p.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
-            continue
-        m = NAME_RE.match(p.name)
-        if m is None:
-            bad.append(p)
-        else:
-            parsed.append((p, int(m.group(1)), int(m.group(2))))
-    return parsed, bad
 
 
 def main() -> None:
@@ -83,7 +63,7 @@ def main() -> None:
         if not d.is_dir():
             print(f"  MISSING SPLIT: {split}")
             continue
-        parsed, bad = scan(d)
+        parsed, bad = scan_split(d)
         data[split] = parsed
         pids = {pid for _, pid, _ in parsed}
         cams = {cam for _, _, cam in parsed}

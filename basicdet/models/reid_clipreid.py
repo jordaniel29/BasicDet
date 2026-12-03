@@ -39,8 +39,14 @@ from typing import Any
 import numpy as np
 import yaml
 
-from basicdet.metrics.reid import evaluate_retrieval
-from basicdet.models.reid_data import ReIDSplit, load_market_dataset
+from basicdet.models.reid_data import (
+    EmbeddedEval,
+    ReIDSplit,
+    load_crop_dir,
+    load_market_dataset,
+    save_embeddings,
+    score_embedded,
+)
 from basicdet.utils.config import ClipReIDExperimentConfig
 from basicdet.utils.runtime import resolve_torch_device
 
@@ -365,6 +371,36 @@ def _embed_split(embedder: Any, split: ReIDSplit, batch: int = 64) -> np.ndarray
     return np.concatenate(feats, axis=0)
 
 
+def embed_eval(config: ClipReIDExperimentConfig, weights: str) -> EmbeddedEval:
+    """Embed the query and gallery splits through the DEPLOYED encoder.
+
+    Using ``piaspace_clip_reid`` (not the training code) makes every eval a
+    deployment-contract test: if the checkpoint fails to load or embeds garbage
+    here, it would do the same inside TRACE.
+
+    Args:
+        config: The experiment configuration (dataset + architecture).
+        weights: Path to a CLIP-ReID ``.pth`` checkpoint.
+
+    Returns:
+        The query/gallery splits and their L2-normalised features.
+
+    Raises:
+        FileNotFoundError: If the dataset directory or ``piaspace_clip_reid`` is
+            missing.
+    """
+    # Evaluation-only sets (e.g. pia_aihub4_v1) ship an empty train split by
+    # design; only query/gallery are read here.
+    data = load_market_dataset(config.data.dataset_dir, require_train=False)
+    embedder = _deployed_embedder(config, weights)
+    return EmbeddedEval(
+        query=data.query,
+        gallery=data.gallery,
+        query_feats=_embed_split(embedder, data.query),
+        gallery_feats=_embed_split(embedder, data.gallery),
+    )
+
+
 def evaluate(
     config: ClipReIDExperimentConfig,
     weights: str,
@@ -372,10 +408,6 @@ def evaluate(
     conf: float | None = None,
 ) -> dict[str, float]:
     """mAP / CMC on query-gallery, embedded through the DEPLOYED encoder.
-
-    Using ``piaspace_clip_reid`` (not the training code) makes every eval a
-    deployment-contract test: if the checkpoint fails to load or embeds
-    garbage here, it would do the same inside TRACE.
 
     Args:
         config: The experiment configuration.
@@ -387,15 +419,7 @@ def evaluate(
         ``{"mAP": ..., "rank1": ..., ...}``.
     """
     del split, conf
-    # Evaluation-only sets (e.g. pia_aihub4_v1) ship an empty train split by
-    # design; only query/gallery are read below.
-    data = load_market_dataset(config.data.dataset_dir, require_train=False)
-    embedder = _deployed_embedder(config, weights)
-    q = _embed_split(embedder, data.query)
-    g = _embed_split(embedder, data.gallery)
-    return evaluate_retrieval(
-        q, data.query.pids, data.query.camids, g, data.gallery.pids, data.gallery.camids
-    )
+    return score_embedded(embed_eval(config, weights))
 
 
 def predict(
@@ -418,13 +442,7 @@ def predict(
         The ``[N, dim]`` feature matrix.
     """
     del conf
-    paths = sorted(Path(source).glob("*.jpg")) + sorted(Path(source).glob("*.png"))
-    split = ReIDSplit(paths, np.zeros(len(paths), np.int64), np.zeros(len(paths), np.int64))
-    embedder = _deployed_embedder(config, weights)
-    feats = _embed_split(embedder, split)
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
-    np.save(output / "features.npy", feats)
-    (output / "index.csv").write_text("\n".join(str(p) for p in paths) + "\n")
-    logger.info("embedded %d crops -> %s", len(paths), output)
+    crops = load_crop_dir(source)
+    feats = _embed_split(_deployed_embedder(config, weights), crops)
+    save_embeddings(output, crops.paths, feats)
     return feats

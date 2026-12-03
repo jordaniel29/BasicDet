@@ -1,0 +1,71 @@
+# Example benchmark definition for basicdet.benchmark — copy it to
+# configs/experiments/ and list the eval splits you want frozen.
+#
+#   python -m basicdet.benchmark --bench configs/reid/bench/example_bench.yaml \
+#       --family reid_personvit --weights runs/reid/<run>/transformer_last.pth \
+#       --label <run> --trained-on market_1501
+#
+# Every source is scored on its own (never pooled): a query only ranks the gallery
+# of its own source, so each number stays comparable across checkpoints.
+
+name: example_bench
+
+# Results append to one CSV here, so the table accumulates across runs.
+output_dir: runs/reid/_bench_example
+
+# FAR/FRR are reported at each cosine threshold. Put the tracker's deployed
+# fixed gate in the middle so a mis-centred checkpoint is visible.
+gates: [0.40, 0.45, 0.50]
+
+sources:
+  - name: market_1501
+    dataset_dir: assets/data/reid/source/market_1501
+    note: Public protocol; comparable to published numbers.
+
+  - name: multi_session_source
+    dataset_dir: assets/data/reid/source/<multi_session_source>
+    # Score within each recording only: a query ranks only its own scenario's
+    # gallery. The capture group reads the scenario out of the crop filename,
+    # e.g. 107_c1_s10_f006150.jpg -> 10.
+    group_pattern: '_s(\d+)_'
+    note: A source whose identities recur across sessions in different clothes.
+
+# A checkpoint carries no architecture, so these supply it per family. They must
+# match what the tracker deploys, or the score describes a model nobody runs.
+families:
+  reid_clipreid:
+    model:
+      backbone: ViT-B-16
+      stride: 12
+      sie_camera: true
+      input_size: [256, 128]
+    train:
+      device: "0"
+      # Evaluation embeds through TRACE's deployed encoder.
+      piaspace_pkg: <TRACE repo>/packages/piaspace-clip-reid/src
+    # piaspace_clip_reid imports the sibling piaspace_trt_runtime package.
+    pythonpath:
+      - <TRACE repo>/packages/piaspace-trt-runtime/src
+
+  reid_personvit:
+    model:
+      input_size: [256, 128]
+      neck_feat: after
+    train:
+      device: "0"
+
+  reid_ftnet:
+    model:
+      linear_num: 512
+      stride: 2
+      input_size: [256, 128]
+    train:
+      device: "0"
+
+  reid_clipfgdi:
+    model:
+      input_size: [224, 224]
+      stride: 16
+      readout: concat_before
+    train:
+      device: "0"

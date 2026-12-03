@@ -9,7 +9,7 @@
 family: reid_ftnet
 
 data:
-  dataset_dir: assets/data/reid/combined_v3
+  dataset_dir: assets/data/reid/combined_v3.1
 
 model:
   linear_num: 512       # embedding dimension after the bottleneck

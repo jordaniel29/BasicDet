@@ -23,12 +23,16 @@ from __future__ import annotations
 
 import csv
 import logging
+import re
 from collections import defaultdict
 from pathlib import Path
 
 logger = logging.getLogger("curation.reid.package")
 
 SPLITS = ("bounding_box_train", "query", "bounding_box_test")
+# `<pid>_c<camid>...`: identity and camera, as every Market-1501 loader reads them.
+NAME_RE = re.compile(r"^(-?\d+)_c(\d+)")
+IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png"})
 TRAIN, QUERY, GALLERY = SPLITS
 
 
@@ -175,3 +179,26 @@ def verify_splits(
             "Market protocol filters same-camera gallery entries, so these can never be "
             "answered and silently drag the average down."
         )
+
+
+def scan_split(split_dir: Path) -> tuple[list[tuple[Path, int, int]], list[Path]]:
+    """Parse ``<pid>_c<camid>`` out of every image name in one split.
+
+    Args:
+        split_dir: One split folder of a Market-1501-layout dataset.
+
+    Returns:
+        ``(parsed, unparseable)``: parsed items are ``(path, pid, camid)``, sorted
+        by path; unparseable lists the images whose names do not follow the layout.
+    """
+    parsed: list[tuple[Path, int, int]] = []
+    bad: list[Path] = []
+    for p in sorted(split_dir.iterdir()):
+        if p.suffix.lower() not in IMAGE_SUFFIXES:
+            continue
+        m = NAME_RE.match(p.name)
+        if m is None:
+            bad.append(p)
+        else:
+            parsed.append((p, int(m.group(1)), int(m.group(2))))
+    return parsed, bad

@@ -168,10 +168,15 @@ own; the per-family module *is* the substance.
 ```text
 basicdet/                       # flat package, pip-installed editable
 ├── train.py  evaluate.py  predict.py   # entry points: python basicdet/train.py --config ...
+├── benchmark.py                # score ReID checkpoints on a frozen set of eval splits
 ├── models/
 │   ├── yolo.py                 # YOLO pipeline: train / evaluate / predict (Ultralytics)
-│   └── rfdetr.py               # RF-DETR pipeline: train / evaluate / predict
-├── metrics/coco.py             # COCO mAP, model-agnostic (used by RF-DETR eval)
+│   ├── rfdetr.py               # RF-DETR pipeline: train / evaluate / predict
+│   ├── reid_{ftnet,clipreid,personvit,clipfgdi}.py  # ReID families (+ reid_data.py)
+│   └── clip_tower.py  domain_adv.py                 # shared ReID building blocks
+├── metrics/                    # coco.py (COCO mAP), reid.py (mAP/CMC),
+│                               #   separability.py (cosine gate FAR/FRR),
+│                               #   mtmc.py (IDF1/HOTA), nfc.py (test-time refinement)
 └── utils/
     ├── config.py               # Pydantic schemas + load_experiment() (tagged union)
     ├── registry.py             # family -> pipeline dispatch (lazy per-family import)
@@ -179,7 +184,9 @@ basicdet/                       # flat package, pip-installed editable
     └── seed.py  logging.py  runtime.py
 configs/{yolo,rfdetr,reid}/example*.yaml  # TRACKED: one documented template per
                                #   family — the only configs meant to be copied
+configs/reid/bench/example_*.yaml  # TRACKED: benchmark + roster templates
 configs/experiments/           # gitignored: configs of runs actually done here
+                               #   (incl. experiments/reid/bench/ — the real benchmarks)
 curation/                      # dataset tooling, split by what it is:
 ├── reid/                      #   TRACKED library — crops.py (parse labels, quality
 │                              #   floors, temporal stride, cut from video),
@@ -190,10 +197,11 @@ curation/                      # dataset tooling, split by what it is:
 │                              #   each crop against its identity centroid, contact
 │                              #   sheets), combine.py (union sources, recipe-driven),
 │                              #   audit.py (structural audit of any packaged set)
-├── convert_personvit_mim.py   #   TRACKED checkpoint converter
-└── recipes/                   #   gitignored: ONE module or YAML per dataset actually
+├── convert_*.py               #   TRACKED checkpoint converters (PersonViT MIM, timm
+│                              #   ViT, TransReID-SSL)
+└── local/                     #   gitignored: ONE module or YAML per dataset actually
                                #   built — paths, scenario lists, held-out identities —
-                               #   plus recipes/mtmdc/ (the persondet_v4-v6 detection
+                               #   plus local/mtmdc/ (the persondet_v4-v6 detection
                                #   pipeline + PLAYBOOK.md; its source footage is no
                                #   longer on this host). Curating a new source = copy
                                #   the nearest recipe, NOT new tooling.
@@ -211,6 +219,8 @@ assets/model/{detection,reid}/  # checkpoints by task (gitignored)
 runs/                           # outputs (gitignored): runs/detect/yolo26/<name>/ (Ultralytics
                                 #   forces the runs/detect/ prefix), runs/rfdetr/<name>/
 tests/                          # pytest — deterministic logic (config loading, etc.)
+notes/  research/              # gitignored: reports + handoff notes; paper-specific code
+                                #   (research/paper_mtmc/) and retired experiments
 ```
 
 **Single config-driven entrypoint:** `basicdet/{train,evaluate,predict}.py` work

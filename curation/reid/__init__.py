@@ -2,7 +2,7 @@
 
 These modules are the *tools*. Everything specific to one dataset — which videos,
 which scenarios, which identities are held out — belongs in a module under
-``curation/recipes/`` (gitignored) or a combine recipe YAML, not here.
+``curation/local/`` (gitignored) or a combine recipe YAML, not here.
 
 Building a new ReID source is four steps, each one call:
 

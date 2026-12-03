@@ -1,0 +1,63 @@
+# EXAMPLE — CLIP-FGDI person-embedder training. Copy this, don't edit in place.
+#
+# Run:   python -m basicdet.train --config configs/reid/example_clipfgdi.yaml
+#
+# CLIP-FGDI (Zhao, Qi, Geng — IEEE TIFS 2025; github.com/Qi5Lei/CLIP-FGDI) is
+# CLIP-ReID plus domain-generalisation prompts; the release has no trained weights,
+# so every checkpoint is trained here from OpenAI CLIP ViT-B/16. Defaults below
+# are the release's `cfgs.py`. Checkpoints must stay loadable by TRACE's
+# apps/trace/worker/reid/clip_fgdi.py. Real experiment configs live in
+# configs/experiments/reid/ (gitignored).
+
+family: reid_clipfgdi
+
+data:
+  dataset_dir: assets/data/reid/final/combined_v3.2   # pids offset per source -> domains
+
+model:
+  clip_weights: ~/.cache/clip/ViT-B-16.pt   # OpenAI release; CLIP-ReID downloads it here
+  input_size: [224, 224]  # the release trains and tests square
+  stride: 16              # vanilla CLIP patches (CLIP-ReID's 12 = overlapping)
+  readout: concat_before  # what embed/evaluate return; see model.readout in the schema
+  epsilon: 0.1            # gradient-reversal strength
+
+train:
+  prior_epochs: 3           # stage 1: image encoder, ID + triplet
+  prompt_epochs: 120        # stage 2: identity prompts (+ adversarial domain head)
+  prompt_domain_epochs: 30  # stage 3: domain prompts (+ plain domain head)
+  image_encoder_epochs: 60  # stage 4: image encoder, full loss
+  batch: 128                # 32 identities x 4 crops (P x K sampler)
+  num_instances: 4
+  prompt_lr: 3.5e-4
+  domain_classifier_lr: 0.01
+  image_encoder_lr: 5.0e-6
+  bias_lr_factor: 2.0
+  weight_decay: 1.0e-4
+  lr_milestones: [30, 50]   # image-encoder LR steps (counter shared with the prior stage)
+  lr_gamma: 0.1
+  warmup_epochs: 10
+  warmup_factor: 0.1
+  beta: 0.1                 # APN loss weight; image-to-text CE gets 1 - beta
+  omega: 0.01               # domain-classifier loss weight in the prompt stages
+  apn_mode: as_released     # as_released | distance (see the module docstring)
+  label_smoothing: 0.1
+  domain_divisor: 1000000   # combined_v*: pid // 1e6 = source index
+  gray_scale: 0.1
+  pad: 10
+  horizontal_flip: 0.4
+  color_jitter: 0.1
+  aug_mix: 0.6
+  random_erasing: 0.0
+  amp: true
+  eval_period: 10           # pooled query/gallery mAP — progress only, never a headline
+  checkpoint_period: 20
+  workers: 8
+  seed: 42
+  device: "0"
+  name: clipfgdi_person
+
+wandb:
+  enabled: true
+  project: person-det
+  entity: null
+  log_model: false

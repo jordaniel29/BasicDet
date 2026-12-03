@@ -222,6 +222,9 @@ class RFDETRExperimentConfig(BaseModel):
 #                        released ReID checkpoint; the output ``.pth`` keeps the
 #                        TransReID key layout TRACE's ``backend: personvit``
 #                        adapter loads unchanged.
+#   - ``reid_clipfgdi``: CLIP-FGDI (CLIP-ReID + domain-generalisation prompts),
+#                        ported natively on the OpenAI CLIP towers; the output
+#                        ``.pth`` is read by TRACE's candidate ``clip_fgdi`` adapter.
 # --------------------------------------------------------------------------- #
 
 
@@ -406,6 +409,16 @@ class PersonViTModelConfig(BaseModel):
             losing arm — the pre-BN feature's compressed cosine scale sits inside
             the production similarity gates.
         drop_path: Stochastic-depth rate during training (upstream MODEL.DROP_PATH).
+        timm_arch: Build the backbone as this timm architecture (e.g.
+            ``vit_base_patch16_siglip_256``) instead of the TRACE-deployable plain
+            ViT. A state-dict cannot record it, so every consumer of such a
+            checkpoint (train, eval, the benchmark's ``model`` overrides) must
+            pass the same value. Such checkpoints are NOT loadable by TRACE.
+        timm_global_pool: Pooling of the ``timm_arch`` backbone when its timm default
+            is not the one wanted — e.g. ``token`` (class token) for DINOv3, whose
+            timm default is ``avg`` while upstream and our BNNeck read the class
+            token. Like ``timm_arch`` it is not recorded in the state-dict, so every
+            consumer must pass the same value. ``None`` keeps the timm default.
     """
 
     weights: Path = Path(
@@ -415,6 +428,32 @@ class PersonViTModelConfig(BaseModel):
     input_size: tuple[int, int] = (256, 128)
     neck_feat: Literal["before", "after"] = "after"
     drop_path: float = 0.1
+    timm_arch: str | None = None
+    timm_global_pool: str | None = None
+
+
+class CameraAdvConfig(BaseModel):
+    """Camera-adversarial head on the pre-BN feature (gradient reversal + MLP).
+
+    A classifier is trained to name the camera a crop came from; its reversed
+    gradient pushes the encoder to drop camera-specific cues (colour cast,
+    viewpoint, resolution). Domain = the ``c<camid>`` in the filename, so the
+    camera ids must be unique across sources (``release/reid_v1.0`` offsets them).
+
+    Attributes:
+        weight: Multiplier on the domain NLL added to the ReID loss.
+        grl_scale: Gradient-reversal strength (the ``lambda`` of the GRL).
+        hidden: Hidden width of the two-layer domain classifier.
+        head_lr_factor: LR multiplier for the head (its own SGD group). The head
+            starts from scratch while the encoder is warm-started, so at the
+            encoder's LR it may never learn the cameras — and a head at chance
+            gives the encoder nothing to unlearn.
+    """
+
+    weight: float = 0.1
+    grl_scale: float = 1.0
+    hidden: int = 512
+    head_lr_factor: float = 1.0
 
 
 class PersonViTTrainConfig(BaseModel):
@@ -452,6 +491,8 @@ class PersonViTTrainConfig(BaseModel):
         seed: Global RNG seed.
         device: ``"auto"``, ``"cpu"``, or a CUDA index string.
         name: Run name; outputs land in ``runs/reid/<name>/``.
+        camera_adv: Camera-adversarial head settings, or ``null`` (default) for
+            the plain ID + triplet recipe.
     """
 
     epochs: int = 120
@@ -474,6 +515,7 @@ class PersonViTTrainConfig(BaseModel):
     seed: int = 42
     device: str = "auto"
     name: str = "personvit_person"
+    camera_adv: CameraAdvConfig | None = None
 
 
 class PersonViTExperimentConfig(BaseModel):
@@ -490,7 +532,121 @@ class PersonViTExperimentConfig(BaseModel):
     wandb: WandbConfig = Field(default_factory=WandbConfig)
 
 
-def _load_yaml(path: Path, schema: type[_ConfigT]) -> _ConfigT:
+class ClipFGDIModelConfig(BaseModel):
+    """CLIP-FGDI architecture + read-out — must match TRACE's ``clip_fgdi`` adapter.
+
+    Attributes:
+        clip_weights: OpenAI ``ViT-B-16.pt`` the towers start from (and that provides
+            the token embedding the prompts are built on, so evaluation needs it too).
+        input_size: Input ``[H, W]``. The release trains and tests at 224x224.
+        stride: Patch-embedding stride (16 = the release; 12 = CLIP-ReID's overlap).
+        readout: Inference feature — ``concat`` (768 + 512), ``cls`` (768) or ``proj``
+            (512), each ``_before`` or ``_after`` the BN neck. The release ranks on
+            ``concat_before``; TRACE gates on cosine, so the benchmark decides.
+        epsilon: Gradient-reversal strength on the adversarial domain classifier.
+    """
+
+    clip_weights: Path = Path("~/.cache/clip/ViT-B-16.pt")
+    input_size: tuple[int, int] = (224, 224)
+    stride: int = 16
+    readout: Literal[
+        "concat_before", "concat_after", "cls_before", "cls_after", "proj_before", "proj_after"
+    ] = "concat_before"
+    epsilon: float = 0.1
+
+
+class ClipFGDITrainConfig(BaseModel):
+    """CLIP-FGDI four-stage training settings (defaults = the release's ``cfgs.py``).
+
+    Attributes:
+        prior_epochs: Stage 1 — image encoder on ID + triplet before any prompt exists.
+        prompt_epochs: Stage 2 — identity prompt context (+ adversarial domain head).
+        prompt_domain_epochs: Stage 3 — domain prompt token (+ plain domain head).
+        image_encoder_epochs: Stage 4 — image encoder with the full loss.
+        batch: P * K crops per batch (release: 128).
+        num_instances: K crops per identity (release: 4).
+        prompt_lr: Adam LR for the prompt contexts (cosine, 5 warm-up epochs).
+        domain_classifier_lr: Adam LR for both domain classifiers (release ``lamda``).
+        image_encoder_lr: Adam LR for the image encoder, necks and heads.
+        bias_lr_factor: Bias LR multiplier in the image-encoder optimizer.
+        weight_decay: Adam weight decay, all groups.
+        lr_milestones: Image-encoder LR x ``lr_gamma`` at these shared-counter epochs.
+        lr_gamma: Step decay factor.
+        warmup_epochs: Linear warm-up length of the image-encoder LR (shared counter
+            across the prior and image-encoder stages, as in the release).
+        warmup_factor: LR multiplier at the start of that warm-up.
+        beta: Weight of the APN loss; the image-to-text CE gets ``1 - beta``.
+        omega: Weight of the domain-classifier loss in the prompt stages.
+        apn_mode: ``as_released`` reproduces the public ``APNLoss`` (cosine similarity
+            fed to a distance-style soft margin); ``distance`` uses ``1 - cos``.
+        label_smoothing: ID-loss label smoothing (release: 0.1).
+        domain_divisor: pid block size that encodes the source domain
+            (``combined_v*``: 1,000,000).
+        gray_scale: Random-grayscale probability.
+        pad: Padding before the random crop.
+        horizontal_flip: Flip probability.
+        color_jitter: Probability of ColorJitter(0.15, 0.1, 0.05, 0.05).
+        aug_mix: AugMix probability.
+        random_erasing: Random-erasing probability (release: 0 = off).
+        amp: fp16 autocast + GradScaler.
+        eval_period: Pooled query/gallery mAP every N image-encoder epochs (0 = off).
+        checkpoint_period: Write ``fgdi_<epoch>.pth`` every N image-encoder epochs.
+        workers: Dataloader worker processes.
+        seed: Global RNG seed.
+        device: ``"auto"``, or a CUDA index string (CPU training is not supported).
+        name: Run name; outputs land in ``runs/reid/<name>/``.
+    """
+
+    prior_epochs: int = 3
+    prompt_epochs: int = 120
+    prompt_domain_epochs: int = 30
+    image_encoder_epochs: int = 60
+    batch: int = 128
+    num_instances: int = 4
+    prompt_lr: float = 3.5e-4
+    domain_classifier_lr: float = 0.01
+    image_encoder_lr: float = 5e-6
+    bias_lr_factor: float = 2.0
+    weight_decay: float = 1e-4
+    lr_milestones: tuple[int, ...] = (30, 50)
+    lr_gamma: float = 0.1
+    warmup_epochs: int = 10
+    warmup_factor: float = 0.1
+    beta: float = 0.1
+    omega: float = 0.01
+    apn_mode: Literal["as_released", "distance"] = "as_released"
+    label_smoothing: float = 0.1
+    domain_divisor: int = 1_000_000
+    gray_scale: float = 0.1
+    pad: int = 10
+    horizontal_flip: float = 0.4
+    color_jitter: float = 0.1
+    aug_mix: float = 0.6
+    random_erasing: float = 0.0
+    amp: bool = True
+    eval_period: int = 10
+    checkpoint_period: int = 20
+    workers: int = 8
+    seed: int = 42
+    device: str = "auto"
+    name: str = "clipfgdi_person"
+
+
+class ClipFGDIExperimentConfig(BaseModel):
+    """Full configuration for a CLIP-FGDI training run.
+
+    Attributes:
+        family: Discriminator selecting the CLIP-FGDI pipeline.
+    """
+
+    family: Literal["reid_clipfgdi"] = "reid_clipfgdi"
+    data: ReIDDataConfig
+    model: ClipFGDIModelConfig = Field(default_factory=ClipFGDIModelConfig)
+    train: ClipFGDITrainConfig = Field(default_factory=ClipFGDITrainConfig)
+    wandb: WandbConfig = Field(default_factory=WandbConfig)
+
+
+def load_yaml(path: Path, schema: type[_ConfigT]) -> _ConfigT:
     """Load and validate a YAML file against a Pydantic schema.
 
     Args:
@@ -512,12 +668,12 @@ def _load_yaml(path: Path, schema: type[_ConfigT]) -> _ConfigT:
 
 def load_config(path: Path) -> YOLOExperimentConfig:
     """Load and validate a YOLO experiment config from a YAML file."""
-    return _load_yaml(path, YOLOExperimentConfig)
+    return load_yaml(path, YOLOExperimentConfig)
 
 
 def load_rfdetr_config(path: Path) -> RFDETRExperimentConfig:
     """Load and validate an RF-DETR experiment config from a YAML file."""
-    return _load_yaml(path, RFDETRExperimentConfig)
+    return load_yaml(path, RFDETRExperimentConfig)
 
 
 # Tagged union: the ``family`` field selects which schema validates the YAML,
@@ -528,6 +684,7 @@ AnyExperiment = (
     | FtNetExperimentConfig
     | ClipReIDExperimentConfig
     | PersonViTExperimentConfig
+    | ClipFGDIExperimentConfig
 )
 AnyExperimentConfig = Annotated[AnyExperiment, Field(discriminator="family")]
 _EXPERIMENT_ADAPTER: TypeAdapter[AnyExperiment] = TypeAdapter(AnyExperimentConfig)
@@ -539,7 +696,7 @@ def load_experiment(path: Path) -> AnyExperiment:
     Args:
         path: Path to the YAML config. Must contain a top-level ``family`` key
             (``yolo`` / ``rfdetr`` / ``reid_ftnet`` / ``reid_clipreid`` /
-            ``reid_personvit``).
+            ``reid_personvit`` / ``reid_clipfgdi``).
 
     Returns:
         The validated config for the matching family.

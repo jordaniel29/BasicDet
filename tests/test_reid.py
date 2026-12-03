@@ -18,7 +18,13 @@ from basicdet.models.reid_data import (
     parse_market_name,
 )
 from basicdet.models.reid_ftnet import FtNet, _strip_head_for_inference
-from basicdet.utils.config import load_experiment
+from basicdet.utils.config import (
+    PersonViTExperimentConfig,
+    PersonViTModelConfig,
+    PersonViTTrainConfig,
+    ReIDDataConfig,
+    load_experiment,
+)
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -72,6 +78,38 @@ def test_retrieval_known_answer_map() -> None:
     assert res["mAP"] == pytest.approx((1 / 2 + 2 / 3) / 2)
     assert res["rank1"] == pytest.approx(0.0)
     assert res["rank5"] == pytest.approx(1.0)
+
+
+def test_retrieval_groups_drop_cross_group_entries() -> None:
+    # Same ranked gallery as the known-answer test, but the wrong top match is in
+    # another group (session): it stops being a distractor, so the two in-group
+    # matches rank 1-2 and AP = 1. A cross-group TRUE match must not count either.
+    q = np.array([[1.0, 0.0]], dtype=np.float32)
+    g = np.array([[0.99, 0.141], [0.98, 0.2], [0.97, 0.24], [1.0, 0.0]], dtype=np.float32)
+    g /= np.linalg.norm(g, axis=1, keepdims=True)
+    args = (q, np.array([1]), np.array([0]), g, np.array([2, 1, 1, 1]), np.array([1, 1, 1, 1]))
+    res = evaluate_retrieval(
+        *args, ranks=(1,), query_groups=np.array([5]), gallery_groups=np.array([6, 5, 5, 6])
+    )
+    assert res["mAP"] == pytest.approx(1.0)
+    assert res["rank1"] == pytest.approx(1.0)
+    # Ungrouped, the cross-group true match (exact duplicate) is rank 1 — so the
+    # grouped result above is not an accident of the ordering.
+    assert evaluate_retrieval(*args, ranks=(1,))["rank1"] == pytest.approx(1.0)
+
+
+def test_retrieval_groups_must_be_given_together() -> None:
+    q = np.array([[1.0, 0.0]], dtype=np.float32)
+    with pytest.raises(ValueError, match="both query_groups and gallery_groups"):
+        evaluate_retrieval(
+            q,
+            np.array([1]),
+            np.array([0]),
+            q,
+            np.array([1]),
+            np.array([1]),
+            query_groups=np.array([1]),
+        )
 
 
 def test_retrieval_miss_outside_max_rank_scores_zero() -> None:
@@ -301,6 +339,37 @@ def test_triplet_loss_requires_pk_batch() -> None:
         batch_hard_triplet_loss(feats, torch.tensor([0, 1, 2, 3]))
 
 
+def test_soft_margin_triplet_stays_finite_for_large_distance_gaps() -> None:
+    # Regression: torch's soft_margin_loss overflowed to inf once d_ap - d_an
+    # passed ~88, which an ImageNet-21k ViT's ~85-norm features hit on step 0
+    # (NaN loss from epoch 1). softplus(x) -> x for large x.
+    from basicdet.models.reid_personvit import batch_hard_triplet_loss
+
+    # Two identities, each positive pair 100 apart, the negatives 1 apart:
+    # the gap is ~99, far past the old overflow point.
+    feats = torch.tensor([[0.0], [100.0], [1.0], [101.0]])
+    labels = torch.tensor([0, 0, 1, 1])
+    loss = batch_hard_triplet_loss(feats, labels)
+    assert torch.isfinite(loss)
+    assert loss.item() == pytest.approx(99.0, abs=1e-3)
+
+
+def test_soft_margin_triplet_matches_torch_where_torch_is_finite() -> None:
+    from torch.nn.functional import soft_margin_loss
+
+    from basicdet.models.reid_personvit import batch_hard_triplet_loss
+
+    torch.manual_seed(0)
+    feats = torch.randn(8, 16)
+    labels = torch.tensor([0, 0, 1, 1, 2, 2, 3, 3])
+    dist = torch.cdist(feats, feats)
+    same = labels[:, None] == labels[None, :]
+    ap = dist.masked_fill(~same, float("-inf")).max(1).values
+    an = dist.masked_fill(same, float("inf")).min(1).values
+    expected = soft_margin_loss(an - ap, torch.ones(8))
+    assert batch_hard_triplet_loss(feats, labels).item() == pytest.approx(expected.item(), rel=1e-5)
+
+
 def test_lr_schedule_warms_up_then_cosine_decays() -> None:
     from basicdet.models.reid_personvit import lr_at_epoch
 
@@ -472,6 +541,26 @@ def test_personvit_forward_shapes_and_neck_feat(tmp_path: Path) -> None:
     assert not torch.allclose(after, before)
 
 
+def test_personvit_loads_transreidssl_ibn_conv_stem(tmp_path: Path) -> None:
+    """An ``ics`` checkpoint (IBN conv stem, half-size projection) round-trips exactly."""
+    from basicdet.models.reid_personvit import ConvStemPatchEmbed, build_model
+
+    source = tmp_path / "released.pth"
+    _tiny_personvit_checkpoint(source)
+    state = torch.load(source, weights_only=True)
+    stem = ConvStemPatchEmbed(_PV_DIM, _PV_PATCH)
+    for key in [k for k in state if k.startswith("base.patch_embed.")]:
+        del state[key]
+    state.update({f"base.patch_embed.{k}": v for k, v in stem.state_dict().items()})
+    torch.save(state, source)
+
+    model = build_model(source, num_classes=5, input_size=_PV_HW, drop_path_rate=0.0).eval()
+    assert isinstance(model.base.patch_embed, ConvStemPatchEmbed)
+    assert torch.equal(model.base.patch_embed.proj.weight, state["base.patch_embed.proj.weight"])
+    with torch.no_grad():
+        assert model(torch.randn(2, 3, *_PV_HW)).shape == (2, _PV_DIM)
+
+
 # --------------------------------------------------------------------------- #
 # configs
 # --------------------------------------------------------------------------- #
@@ -491,3 +580,131 @@ def test_reid_configs_load(path: str, family: str) -> None:
     config = load_experiment(REPO / path)
     assert config.family == family
     assert config.model.input_size == (256, 128)  # must match TRACE inference
+
+
+def test_personvit_train_with_camera_adv_head(tmp_path: Path, monkeypatch) -> None:
+    """One CPU epoch with the camera head: TRACE checkpoint stays head-free."""
+    from basicdet.models import reid_personvit
+    from basicdet.utils.config import (
+        CameraAdvConfig,
+        PersonViTExperimentConfig,
+        PersonViTModelConfig,
+        PersonViTTrainConfig,
+        ReIDDataConfig,
+    )
+
+    data_dir = _make_market_dir(tmp_path / "data", n_ids=4, cams=(1, 2))
+    source = tmp_path / "released.pth"
+    _tiny_personvit_checkpoint(source, num_ids=7)
+    monkeypatch.setattr(reid_personvit, "RUNS_DIR", tmp_path / "runs")
+    config = PersonViTExperimentConfig(
+        data=ReIDDataConfig(dataset_dir=data_dir),
+        model=PersonViTModelConfig(weights=source, input_size=_PV_HW, drop_path=0.0),
+        train=PersonViTTrainConfig(
+            epochs=1,
+            batch=4,
+            num_instances=2,
+            warmup_epochs=0,
+            amp=False,
+            workers=0,
+            device="cpu",
+            checkpoint_period=1,
+            name="camadv",
+            camera_adv=CameraAdvConfig(weight=0.1, grl_scale=1.0, hidden=8),
+        ),
+    )
+    last = reid_personvit.train(config)
+    state = torch.load(last, map_location="cpu")
+    assert not any(k.startswith(("fc1", "fc2", "bn1")) for k in state)  # head not in checkpoint
+    assert (last.parent / "camera_adv_head_last.pth").is_file()
+    head = torch.load(last.parent / "camera_adv_head_last.pth", map_location="cpu")
+    assert head["fc2.weight"].shape == (2, 8)  # two cameras in the synthetic set
+    # Loadable by the deployment path.
+    model = reid_personvit.build_model(last, num_classes=4, input_size=_PV_HW, drop_path_rate=0.0)
+    model.eval()
+    with torch.no_grad():
+        assert model(torch.randn(2, 3, *_PV_HW)).shape == (2, _PV_DIM)
+
+
+def test_grad_reverse_and_compact_labels() -> None:
+    import numpy as np
+
+    from basicdet.models.domain_adv import compact_labels, grad_reverse
+
+    x = torch.ones(3, requires_grad=True)
+    grad_reverse(x, 0.5).sum().backward()
+    assert torch.allclose(x.grad, torch.full((3,), -0.5))
+    labels, mapping = compact_labels(np.asarray([101, 3, 101, 402]))
+    assert labels.tolist() == [1, 0, 1, 2] and mapping == {3: 0, 101: 1, 402: 2}
+
+
+# --------------------------------------------------------------------------- #
+# shared evaluate / predict plumbing (reid_data)
+# --------------------------------------------------------------------------- #
+def _personvit_eval_config(data_dir: Path, weights: Path) -> PersonViTExperimentConfig:
+    return PersonViTExperimentConfig(
+        data=ReIDDataConfig(dataset_dir=data_dir),
+        model=PersonViTModelConfig(weights=weights, input_size=_PV_HW),
+        train=PersonViTTrainConfig(device="cpu"),
+    )
+
+
+def test_personvit_evaluate_scores_an_eval_only_set(tmp_path: Path) -> None:
+    # Regression: evaluate() used to require a train split, so it crashed on
+    # eval-only sets (pia_aihub4_v1) while embed_eval() worked.
+    from basicdet.models import reid_personvit
+
+    data_dir = _make_market_dir(tmp_path / "data")
+    for crop in (data_dir / "bounding_box_train").iterdir():
+        crop.unlink()
+    weights = tmp_path / "released.pth"
+    _tiny_personvit_checkpoint(weights)
+    scores = reid_personvit.evaluate(_personvit_eval_config(data_dir, weights), str(weights))
+    assert 0.0 <= scores["mAP"] <= 1.0
+
+
+def test_personvit_predict_writes_one_row_per_crop(tmp_path: Path) -> None:
+    from basicdet.models import reid_personvit
+
+    data_dir = _make_market_dir(tmp_path / "data")
+    weights = tmp_path / "released.pth"
+    _tiny_personvit_checkpoint(weights)
+    out = tmp_path / "out"
+    feats = reid_personvit.predict(
+        _personvit_eval_config(data_dir, weights), str(weights), data_dir / "query", out
+    )
+    rows = (out / "index.csv").read_text().splitlines()
+    assert feats.shape == (len(rows), _PV_DIM)
+    assert np.load(out / "features.npy").shape == feats.shape
+
+
+def test_load_crop_dir_lists_images_only(tmp_path: Path) -> None:
+    from basicdet.models.reid_data import load_crop_dir
+
+    img = Image.new("RGB", (8, 16))
+    img.save(tmp_path / "b.jpg")
+    img.save(tmp_path / "a.png")
+    (tmp_path / "notes.txt").write_text("x")
+    crops = load_crop_dir(tmp_path)
+    assert [p.name for p in crops.paths] == ["b.jpg", "a.png"]
+    assert crops.pids.tolist() == [0, 0] and crops.camids.tolist() == [0, 0]
+
+
+def test_load_crop_dir_missing_directory_fails_loudly(tmp_path: Path) -> None:
+    from basicdet.models.reid_data import load_crop_dir
+
+    with pytest.raises(FileNotFoundError):
+        load_crop_dir(tmp_path / "nope")
+
+
+def test_score_embedded_matches_evaluate_retrieval() -> None:
+    from basicdet.models.reid_data import EmbeddedEval, score_embedded
+
+    feats = np.eye(2, dtype=np.float32)
+    query = ReIDSplit([Path("q0"), Path("q1")], np.array([1, 2]), np.array([1, 1]))
+    gallery = ReIDSplit([Path("g0"), Path("g1")], np.array([1, 2]), np.array([2, 2]))
+    embedded = EmbeddedEval(query=query, gallery=gallery, query_feats=feats, gallery_feats=feats)
+    expected = evaluate_retrieval(
+        feats, query.pids, query.camids, feats, gallery.pids, gallery.camids
+    )
+    assert score_embedded(embedded) == expected

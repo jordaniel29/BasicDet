@@ -48,6 +48,8 @@ def evaluate_retrieval(
     gallery_pids: IntArray,
     gallery_camids: IntArray,
     ranks: tuple[int, ...] = (1, 5, 10),
+    query_groups: IntArray | None = None,
+    gallery_groups: IntArray | None = None,
 ) -> dict[str, float]:
     """Compute mAP and CMC rank-k under the Market-1501 protocol.
 
@@ -59,13 +61,21 @@ def evaluate_retrieval(
         gallery_pids: Gallery identity labels.
         gallery_camids: Gallery camera ids.
         ranks: CMC ranks to report.
+        query_groups: Optional group id per query (e.g. recording session). When
+            given, each query ranks only the gallery entries of its own group,
+            so a cross-group entry is neither a hit nor a distractor. Equivalent
+            to scoring every group separately and averaging per query.
+        gallery_groups: Group id per gallery entry; required with ``query_groups``.
 
     Returns:
         ``{"mAP": ..., "rank1": ..., "rank5": ..., ...}`` — all in ``[0, 1]``.
 
     Raises:
-        ValueError: If no query has a valid cross-camera match in the gallery.
+        ValueError: If no query has a valid cross-camera match in the gallery, or
+            only one of ``query_groups`` / ``gallery_groups`` is given.
     """
+    if (query_groups is None) != (gallery_groups is None):
+        raise ValueError("pass both query_groups and gallery_groups, or neither")
     dist = cosine_distance(query_feats, gallery_feats)
     n_query = dist.shape[0]
     max_rank = max(ranks)
@@ -78,6 +88,8 @@ def evaluate_retrieval(
         keep = ~(
             (gallery_pids[order] == query_pids[i]) & (gallery_camids[order] == query_camids[i])
         )
+        if query_groups is not None and gallery_groups is not None:
+            keep &= gallery_groups[order] == query_groups[i]
         matches = (gallery_pids[order][keep] == query_pids[i]).astype(np.int32)
         if not matches.any():
             continue  # identity absent from other cameras — excluded per protocol

@@ -33,7 +33,7 @@ Crops are hardlinked, so a combination costs no extra disk and every source stay
 untouched.
 
 Usage (from the repo root, conda env ``persondet``):
-    python -m curation.reid.combine --recipe curation/recipes/combined_v3.yaml
+    python -m curation.reid.combine --recipe curation/recipes/combined_v3.1.yaml
     python -m curation.reid.combine --recipe ... --verify-only
 """
 
@@ -42,19 +42,18 @@ from __future__ import annotations
 import argparse
 import csv
 import logging
-import re
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
+from curation.reid.package import SPLITS, scan_split
+
 logger = logging.getLogger("curation.reid.combine")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 REID = REPO_ROOT / "assets/data/reid"
-SPLITS = ("bounding_box_train", "query", "bounding_box_test")
-NAME_RE = re.compile(r"^(-?\d+)_c(\d+)")
 JUNK_PID = -1
 
 
@@ -82,7 +81,7 @@ def load_recipe(path: Path) -> tuple[str, tuple[Source, ...]]:
 
     Format::
 
-        name: combined_v3          # output directory under assets/data/reid
+        name: combined_v3.1          # output directory under assets/data/reid
         sources:
           - name: market_1501      # directory under assets/data/reid
             tag: mk                # short token put in output filenames
@@ -128,15 +127,15 @@ def load_recipe(path: Path) -> tuple[str, tuple[Source, ...]]:
 
 
 def scan(split_dir: Path) -> list[tuple[Path, int, int]]:
-    """``(path, pid, camid)`` for every parseable image in a split."""
-    rows: list[tuple[Path, int, int]] = []
-    for p in sorted(split_dir.iterdir()):
-        if p.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
-            continue
-        m = NAME_RE.match(p.name)
-        if m is None:
-            raise ValueError(f"unparseable crop name: {p}")
-        rows.append((p, int(m.group(1)), int(m.group(2))))
+    """``(path, pid, camid)`` for every image in a split.
+
+    Raises:
+        ValueError: If any image name does not follow ``<pid>_c<camid>`` — a union
+            built from it would silently drop crops.
+    """
+    rows, bad = scan_split(split_dir)
+    if bad:
+        raise ValueError(f"unparseable crop name: {bad[0]}")
     return rows
 
 

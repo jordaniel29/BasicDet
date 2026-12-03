@@ -26,6 +26,8 @@ dependencies = [
     "timm>=1.0",
     "pydantic>=2.7",
     "pyyaml>=6.0",
+    # Hungarian matching of labelled boxes to detections (curation/reid/crops.py).
+    "scipy>=1.11",
     "wandb>=0.17",
 ]
 
@@ -68,8 +70,10 @@ module = [
     "pycocotools.*",
     "PIL.*",
     "timm.*",
+    "torchvision.*",
     "tqdm",
     "cv2",
+    "scipy.*",
 ]
 ignore_missing_imports = true
 
