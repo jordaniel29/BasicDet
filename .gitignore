@@ -48,3 +48,9 @@ configs/experiments/
 # One module per dataset actually built (paths, scenario lists, held-out ids).
 # The reusable half lives in curation/reid/ and curation/*.py, which ARE tracked.
 curation/local/
+
+# Datasets, checkpoints and model weights (hundreds of GB; kept on the NAS).
+assets/
+# Project records, not framework: reports, handoff notes, paper-specific code.
+notes/
+research/
